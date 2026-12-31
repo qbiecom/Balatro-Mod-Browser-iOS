@@ -1172,8 +1172,7 @@ final class ModFolderStore: ObservableObject {
         for mod in mods {
             guard !Task.isCancelled,
                   let catalogMod = catalogMod(forInstalledMod: mod),
-                  let release = try? await latestRelease(for: catalogMod),
-                  let release else { continue }
+                  let release = try? await latestRelease(for: catalogMod) else { continue }
             versions[catalogMod.id.lowercased()] = release.tagName
         }
         return versions
