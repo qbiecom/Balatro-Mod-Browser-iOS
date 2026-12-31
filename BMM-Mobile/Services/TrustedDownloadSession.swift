@@ -11,7 +11,9 @@ nonisolated final class TrustedDownloadSession: NSObject, URLSessionTaskDelegate
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
         "github-releases.githubusercontent.com",
-        "gitlab.com"
+        "gitlab.com",
+        "codeberg.org",
+        "api.codeberg.org"
     ]
 
     private(set) var session: URLSession!

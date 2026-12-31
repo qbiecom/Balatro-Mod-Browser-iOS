@@ -684,6 +684,7 @@ final class ModFolderStore: ObservableObject {
             do {
                 let records = try await fileService.updateRecords(for: mods, gameFolderID: gameFolderID)
                 let modificationDates = await fileService.modificationDates(for: mods)
+                let releaseVersions = await self.latestReleaseVersions(for: mods)
                 guard !Task.isCancelled, generation == gameFolderGeneration else { return }
                 let recordsByPath = Dictionary(uniqueKeysWithValues: records.map {
                     ($0.normalizedModPath, $0)
@@ -692,8 +693,8 @@ final class ModFolderStore: ObservableObject {
                     guard let catalogID = record.catalogID,
                           let catalogMod = self.catalogMods[catalogID.lowercased()],
                           let current = record.currentVersion,
-                          let available = catalogMod.version,
-                          current != available else { return nil }
+                          let available = releaseVersions[catalogID.lowercased()] ?? catalogMod.version,
+                          Self.normalizedVersion(current) != Self.normalizedVersion(available) else { return nil }
                     return record.name.lowercased()
                 })
                 updateNames.formUnion(mods.compactMap { mod in
@@ -1107,9 +1108,81 @@ final class ModFolderStore: ObservableObject {
     /// Uses the index's author-provided URL without contacting the retired BMI download tracker.
     private func resolveDownloadURL(for mod: CatalogMod) async throws -> URL {
         if isSteamodded(mod) { return try await latestSteamoddedReleaseURL() }
+        if let release = try? await latestRelease(for: mod), let archiveURL = release.archiveURL {
+            return archiveURL
+        }
         guard let value = mod.downloadURL, let url = URL(string: value) else { throw ModInstallError.downloadFailed }
         guard TrustedDownloadSession.isTrusted(url) else { throw ModInstallError.untrustedDownloadURL }
         return url
+    }
+
+    private struct UpstreamRelease: Decodable {
+        let tagName: String
+        let draft: Bool
+        let prerelease: Bool
+        let zipballURL: URL?
+        let assets: [Asset]
+
+        struct Asset: Decodable {
+            let name: String
+            let browserDownloadURL: URL?
+
+            enum CodingKeys: String, CodingKey {
+                case name
+                case browserDownloadURL = "browser_download_url"
+            }
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case tagName = "tag_name"
+            case draft, prerelease
+            case zipballURL = "zipball_url"
+            case assets
+        }
+
+        var archiveURL: URL? {
+            if let zipballURL, TrustedDownloadSession.isTrusted(zipballURL) { return zipballURL }
+            if let assetURL = assets.first(where: { $0.name.lowercased().hasSuffix(".zip") })?.browserDownloadURL,
+               TrustedDownloadSession.isTrusted(assetURL) { return assetURL }
+            return nil
+        }
+    }
+
+    /// Mirrors IMM: inspect the repository's release list, ignore drafts/prereleases,
+    /// and use the newest stable tag for update badges and installation archives.
+    private func latestRelease(for mod: CatalogMod) async throws -> UpstreamRelease? {
+        guard let repositoryURL = mod.websiteURL,
+              let host = repositoryURL.host?.lowercased(),
+              host == "github.com" || host == "codeberg.org",
+              let owner = repositoryURL.pathComponents.dropFirst().first,
+              let repository = repositoryURL.pathComponents.dropFirst(2).first,
+              !owner.isEmpty, !repository.isEmpty else { return nil }
+        let apiBase = host == "codeberg.org" ? "https://codeberg.org/api/v1/repos" : "https://api.github.com/repos"
+        guard let endpoint = URL(string: "\(apiBase)/\(owner)/\(repository)/releases") else { return nil }
+        var request = URLRequest(url: endpoint)
+        request.timeoutInterval = 20
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        let (data, _) = try await downloadSession.data(for: request, maximumBytes: 4 * 1024 * 1024)
+        let releases = try JSONDecoder().decode([UpstreamRelease].self, from: data)
+        return releases.first { !$0.draft && !$0.prerelease && !Self.normalizedVersion($0.tagName).isEmpty }
+    }
+
+    private func latestReleaseVersions(for mods: [InstalledMod]) async -> [String: String] {
+        var versions: [String: String] = [:]
+        for mod in mods {
+            guard !Task.isCancelled,
+                  let catalogMod = catalogMod(forInstalledMod: mod),
+                  let release = try? await latestRelease(for: catalogMod),
+                  let release else { continue }
+            versions[catalogMod.id.lowercased()] = release.tagName
+        }
+        return versions
+    }
+
+    private static func normalizedVersion(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "^v", with: "", options: .regularExpression)
     }
 
     /// Installs the official published release, keeping development builds an explicit choice.
